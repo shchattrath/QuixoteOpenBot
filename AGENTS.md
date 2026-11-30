@@ -421,3 +421,26 @@ They describe the enforced syntax, fixture behavior, and reasons for removed rul
   or `@ts-ignore`; disables rules through `biome.json` overrides or removes a GritQL plugin; widens
   a boundary to `any` or `unknown`; or uses an assertion to bypass a checker. Fix the domain issue,
   or explain why the rule is wrong and let the developer decide.
+
+## Quixote Fork PR & Branch Policy
+
+- Every change goes through a Pull Request from a feature branch. Never push directly to `main`, and never merge a PR without explicit user approval.
+- Keep `LICENSE`, `NOTICE`, and PolyForm Noncommercial 1.0.0 notices byte-for-byte intact.
+- Use `.github/pull_request_template.md` and this title format for every fork PR:
+
+```text
+[CATEGORY] [Feat|Fix|Bug] <short description>
+```
+
+Categories (use one primary category, or `[A/B]` only when tightly coupled):
+
+- `[BRIDGE]` — loopback HTTP/WS `/v1/*` bridge, auth, and event stream
+- `[FRAMING]` — scoped prompt and instruction injection
+- `[CATALOG]` — read-only marketplace, plugins, and redacted MCP metadata
+- `[REPO]` — repo-wide docs, CI, or tooling
+
+Body sections:
+
+- `# Description` — 2–3 sentences explaining the prior gap, the solution, and how it works.
+- `# Proof` — screenshots, recordings, benchmark numbers, build/curl output, or other proof it works.
+- `# Testing` — list each new or updated test (`<TestName> — <what it verifies and why>`), or explain why none were added and list the checks run.
