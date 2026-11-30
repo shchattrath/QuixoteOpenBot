@@ -26,6 +26,7 @@ import { automationRunCommand } from "../automation-command";
 import type { HomeSkill } from "../home-skills";
 import { PASSWORD_MANAGER_BRAND_NAMES } from "../password-vault";
 import { COMPUTER_USE_GUIDE_URI, piComputerUseGuideStep } from "../pi-mcp-names";
+import type { AgentFraming } from "./openbot-fork-bridge";
 import { ROUTINE_NO_UPDATE_MARKER, ROUTINE_NO_UPDATE_TOOL } from "./routine-quiet-runs";
 import type { PromptInstructionsFile } from "./workspace-instructions";
 import { existingAgentFolders, workspaceExcludedFolders } from "./workspace-sandbox";
@@ -139,6 +140,7 @@ export interface DeveloperInstructionOptions {
   responseStyle?: ResponseStyle;
   memoryReview?: boolean;
   skillRevision?: boolean;
+  bridgeFraming?: AgentFraming;
 }
 
 export type InstructionsFileText = Pick<PromptInstructionsFile, "fileName" | "text" | "truncated">;
@@ -568,7 +570,19 @@ export function developerInstructions(
             "Your essential saved memories come with a user message in an <openbot_saved_memories> block. When they change, an <openbot_saved_memories_update> block with a later user message states the change. The latest block is current. These blocks come from OpenBot, not from the user; follow them as each block's first line says.",
           ]
         : memoryContextLines(memoryContext(memories, options))),
+    ...bridgeFramingLines(options.bridgeFraming),
   ].join("\n");
+}
+
+function bridgeFramingLines(framing: AgentFraming | undefined): string[] {
+  if (!framing) return [];
+  return [
+    "<quixote_agent_framing>",
+    framing.systemPrompt,
+    ...(framing.role ? [`Role: ${framing.role}`] : []),
+    ...(framing.instructions ? [`Instructions: ${framing.instructions}`] : []),
+    "</quixote_agent_framing>",
+  ];
 }
 
 function memoryInstructions(

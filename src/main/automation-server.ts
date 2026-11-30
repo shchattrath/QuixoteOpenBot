@@ -2,7 +2,9 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import type { Duplex } from "node:stream";
 import { INPUT_LIMITS } from "@openbot/contracts/input-limits";
+import type { AgentEvent } from "@openbot/contracts/ipc";
 import {
   type AgentDefaults,
   type AgentModelOption,
@@ -17,12 +19,13 @@ import {
   type RoutineRun,
   type UpdateAgentInput,
 } from "@openbot/contracts/ipc";
-import { type DynamicRecord, isDynamicRecord, isString } from "@openbot/contracts/runtime-values";
+import { type DynamicRecord, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
 import { ContextResetBusyError } from "@openbot/contracts/team-protocol/context-reset-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { createOpenBotLogger, type LogValue, registerSecretValue, toLogValue } from "@openbot/logging";
 import { RoutineInputError } from "@openbot/team-client/routine-schedule";
 import { Effect, Exit, Schema, Scope, Semaphore } from "effect";
+import { type RawData, WebSocket, WebSocketServer } from "ws";
 import { AgentSettingsRefused } from "../backend/agent/agent-settings-refused";
 import { ForbiddenAttentionAnswer, InactiveAttentionRequest } from "../backend/agent/inactive-attention-request";
 import {
@@ -31,9 +34,21 @@ import {
   requestedRuntime,
   requireRunnableChange,
 } from "../backend/agent/model-tools";
+import {
+  type AgentFraming,
+  type BridgeEvent,
+  OPENBOT_FORK_BRIDGE_PROTOCOL,
+  OPENBOT_FORK_BRIDGE_REVISION,
+  type OpenBotForkBridge,
+} from "../backend/agent/openbot-fork-bridge";
 import type { AgentLifecycleFailed, AgentService } from "../backend/agent-service";
 import { writeFileAtomically } from "../backend/atomic-json-file";
-import { AUTOMATION_HEADERS_FILE, AUTOMATION_TOKEN_FILE, AUTOMATION_URL_FILE } from "../backend/automation-command";
+import {
+  AUTOMATION_HEADERS_FILE,
+  AUTOMATION_PROTOCOL_FILE,
+  AUTOMATION_TOKEN_FILE,
+  AUTOMATION_URL_FILE,
+} from "../backend/automation-command";
 import { causeHelpers, runCauseEffect } from "../backend/effect-boundary";
 import { readBodyWithin } from "./http-body";
 import { listenLoopback } from "./listen-loopback";
@@ -44,9 +59,10 @@ const logger = createOpenBotLogger("automation");
 
 const HOUR_MS = 60 * 60 * 1000;
 const BODY_LIMIT_BYTES = 32 * 1024;
+const BRIDGE_EVENT_PATH = "/v1/events";
 const RUN_PATH = /^\/v1\/agents\/([^/]+)\/routines\/([^/]+)\/run$/;
 const AGENT_PATH =
-  /^\/v1\/agents\/([^/]+)\/(messages|pending|settings|context\/clear|deliveries\/([^/]+)|prompts\/([^/]+)\/answer|approvals\/([^/]+)\/respond)$/;
+  /^\/v1\/agents\/([^/]+)\/(messages|pending|settings|framing|context\/clear|deliveries\/([^/]+)|prompts\/([^/]+)\/answer|approvals\/([^/]+)\/respond)$/;
 const ENDED_DELIVERY_STATUSES: ReadonlySet<QueueDelivery["status"]> = new Set([
   "completed",
   "failed",
@@ -82,17 +98,23 @@ export interface AutomationServerOptions {
     waitId?: string;
   }) => Effect.Effect<Pick<RoutineRun, "id" | "deliveryId">, AgentLifecycleFailed>;
   now?: () => number;
-  sendMessage: AgentService["sendMessage"];
+  sendMessage: (
+    input: Parameters<AgentService["sendMessage"]>[0],
+    framing?: AgentFraming,
+  ) => ReturnType<AgentService["sendMessage"]>;
+  messageIsRetry: (input: Parameters<AgentService["sendMessage"]>[0]) => boolean;
   getLocalAttention: AgentService["getLocalAttention"];
   respondToLocalAttention: AgentService["respondToLocalAttention"];
   delivery: (deliveryId: string) => Pick<QueueDelivery, "recipientAgentId" | "status" | "turnId" | "error"> | null;
   turnAnswer: (agentId: string, turnId: string) => string | null;
   updateAgent: (input: UpdateAgentInput) => Effect.Effect<UpdatedAgent, { readonly cause: unknown }>;
   clearAgentContext: (agentId: string) => Effect.Effect<void, { readonly cause: unknown }>;
+  bridge: OpenBotForkBridge;
 }
 
 export class AutomationServer {
   readonly #options: AutomationServerOptions;
+  readonly #bridge: OpenBotForkBridge;
   readonly #now: () => number;
   readonly #runs = new Map<string, number[]>();
   #server: Server | null = null;
@@ -102,9 +124,14 @@ export class AutomationServer {
   readonly #scope = Scope.makeUnsafe();
   #stopped = false;
   #filesClean = false;
+  #webSockets: WebSocketServer | null = null;
+  #bridgeUnsubscribe: (() => void) | null = null;
+  #upgradeListener: ((request: IncomingMessage, socket: Duplex, head: Buffer) => void) | null = null;
+  readonly #subscriptions = new WeakMap<WebSocket, ReadonlySet<string> | null>();
 
   constructor(options: AutomationServerOptions) {
     this.#options = options;
+    this.#bridge = options.bridge;
     this.#now = options.now ?? Date.now;
   }
 
@@ -146,14 +173,56 @@ export class AutomationServer {
     );
   }
 
+  observeEvent(event: AgentEvent): void {
+    if (event.type === "queue-changed") {
+      for (const delivery of event.snapshot.deliveries) {
+        if (ENDED_DELIVERY_STATUSES.has(delivery.status)) this.#bridge.forgetDeliveries([delivery.id]);
+        this.#bridge.publish("delivery.changed", event.snapshot.agentId, {
+          deliveryId: delivery.id,
+          ...this.#deliveryResult(event.snapshot.agentId, delivery.id),
+        });
+      }
+      this.#bridge.publish("attention.changed", event.snapshot.agentId, this.#pendingResult(event.snapshot.agentId));
+      return;
+    }
+    if (
+      event.type === "prompt" ||
+      event.type === "approval" ||
+      event.type === "agent-input-resolved" ||
+      event.type === "browser-takeover-requested" ||
+      event.type === "browser-takeover-resolved"
+    ) {
+      const agentId =
+        event.type === "approval"
+          ? event.approval.agentId
+          : event.type === "browser-takeover-requested"
+            ? event.request.agentId
+            : event.agentId;
+      this.#bridge.publish("attention.changed", agentId, this.#pendingResult(agentId));
+      return;
+    }
+    if (event.type === "agents-changed" || event.type === "agent-session-settings-changed") {
+      const agentId = event.type === "agent-session-settings-changed" ? event.agentId : null;
+      this.#bridge.publish("agent.changed", agentId, agentId ? { agentId } : this.#publicAgents());
+      return;
+    }
+    if (event.type === "status") this.#bridge.publish("engine.status", null, this.#status());
+  }
+
   readonly #start = Effect.fn("AutomationServer.start")(function* (this: AutomationServer) {
     const token = randomBytes(32).toString("base64url");
     registerSecretValue(token);
     const server = createServer((request, response) => void this.#handle(request, response));
+    const webSockets = new WebSocketServer({ noServer: true, maxPayload: BODY_LIMIT_BYTES });
+    const upgradeListener = (request: IncomingMessage, socket: Duplex, head: Buffer) =>
+      this.#upgrade(request, socket, head, webSockets);
+    server.on("upgrade", upgradeListener);
     const port = yield* automationIO(() =>
       listenLoopback(server, () => new Error("Unable to bind the automation server.")),
     );
     this.#server = server;
+    this.#webSockets = webSockets;
+    this.#upgradeListener = upgradeListener;
     this.#port = port;
     this.#token = Buffer.from(token);
     this.#filesClean = false;
@@ -164,26 +233,38 @@ export class AutomationServer {
       yield* writeAutomationFile(join(root, AUTOMATION_TOKEN_FILE), token);
       yield* writeAutomationFile(join(root, AUTOMATION_HEADERS_FILE), `Authorization: Bearer ${token}\n`);
       yield* writeAutomationFile(join(root, AUTOMATION_URL_FILE), `http://127.0.0.1:${port}`);
+      yield* writeAutomationFile(join(root, AUTOMATION_PROTOCOL_FILE), OPENBOT_FORK_BRIDGE_PROTOCOL);
     }).pipe(Effect.catch((error) => Effect.andThen(this.#close(), Effect.fail(error))));
+    this.#bridgeUnsubscribe = this.#bridge.subscribe((event) => this.#broadcast(event));
+    this.#bridge.publish("engine.status", null, this.#status());
     logger.info(`The automation server listens on port ${this.#port}.`);
   }).bind(this);
 
   readonly #close = Effect.fn("AutomationServer.close")(function* (this: AutomationServer) {
     const server = this.#server;
     if (!server && this.#filesClean) return;
+    const webSockets = this.#webSockets;
+    const upgradeListener = this.#upgradeListener;
+    this.#bridgeUnsubscribe?.();
+    this.#bridgeUnsubscribe = null;
+    for (const client of webSockets?.clients ?? []) client.terminate();
+    webSockets?.close();
     this.#server = null;
+    this.#webSockets = null;
+    this.#upgradeListener = null;
     this.#token = Buffer.alloc(0);
     this.#runs.clear();
     const { root } = this.#options;
     yield* automationIO(() =>
       Promise.all(
-        [AUTOMATION_URL_FILE, AUTOMATION_TOKEN_FILE, AUTOMATION_HEADERS_FILE].map((name) =>
+        [AUTOMATION_URL_FILE, AUTOMATION_TOKEN_FILE, AUTOMATION_HEADERS_FILE, AUTOMATION_PROTOCOL_FILE].map((name) =>
           rm(join(root, name), { force: true }),
         ),
       ),
     );
     this.#filesClean = true;
     if (!server) return;
+    if (upgradeListener) server.off("upgrade", upgradeListener);
     server.closeAllConnections();
     yield* Effect.callback<void>((resume) => {
       server.close(() => resume(Effect.void));
@@ -194,18 +275,23 @@ export class AutomationServer {
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       if (request.headers.host !== `127.0.0.1:${this.#port}` || request.headers.origin !== undefined) {
-        return send(response, 403, { error: "forbidden" });
+        return sendError(response, 403, "The local bridge refused this request.", false);
       }
-      if (!this.#authorized(request.headers.authorization)) return send(response, 401, { error: "unauthorized" });
+      if (!this.#authorized(request.headers.authorization))
+        return sendError(response, 401, "The bearer token is missing or invalid.", false);
       const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+      if (path === "/v1/status") {
+        if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
+        return send(response, 200, this.#status());
+      }
       if (path === "/v1/agents") {
-        if (request.method !== "GET") return send(response, 405, { error: "method not allowed" });
+        if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
         return send(response, 200, this.#listAgents());
       }
       const agentMatch = AGENT_PATH.exec(path);
       if (agentMatch?.[1] && agentMatch[2]) {
         const agentId = decodePathPart(agentMatch[1]);
-        if (agentId === null) return send(response, 404, { error: "not found" });
+        if (agentId === null) return sendError(response, 404, "The resource was not found.", false);
         await this.#agentRequest(
           request,
           response,
@@ -216,20 +302,20 @@ export class AutomationServer {
         return;
       }
       const match = RUN_PATH.exec(path);
-      if (!match?.[1] || !match[2]) return send(response, 404, { error: "not found" });
-      if (request.method !== "POST") return send(response, 405, { error: "method not allowed" });
+      if (!match?.[1] || !match[2]) return sendError(response, 404, "The resource was not found.", false);
+      if (request.method !== "POST") return sendError(response, 405, "The method is not allowed.", false);
       const agentId = decodePathPart(match[1]);
       const routineId = decodePathPart(match[2]);
-      if (agentId === null || routineId === null) return send(response, 404, { error: "not found" });
+      if (agentId === null || routineId === null) return sendError(response, 404, "The resource was not found.", false);
       await this.#run(request, response, agentId, routineId);
     } catch (error) {
-      if (error instanceof HttpError) return send(response, error.status, { error: error.message });
-      if (error instanceof InactiveAttentionRequest) return send(response, 409, { error: error.message });
-      if (error instanceof ForbiddenAttentionAnswer) return send(response, 403, { error: error.message });
-      if (error instanceof AgentSettingsRefused) return send(response, 409, { error: error.message });
-      if (error instanceof ContextResetBusyError) return send(response, 409, { error: error.message });
+      if (error instanceof HttpError) return sendError(response, error.status, error.message);
+      if (error instanceof InactiveAttentionRequest) return sendError(response, 409, error.message);
+      if (error instanceof ForbiddenAttentionAnswer) return sendError(response, 403, error.message, false);
+      if (error instanceof AgentSettingsRefused) return sendError(response, 409, error.message, true);
+      if (error instanceof ContextResetBusyError) return sendError(response, 409, error.message, true);
       logger.warn("An automation request failed.", error);
-      if (!response.headersSent) send(response, 500, { error: "internal error" });
+      if (!response.headersSent) sendError(response, 500, "internal error", false);
     }
   }
 
@@ -242,25 +328,23 @@ export class AutomationServer {
   ): Promise<void> {
     this.#requireAgent(agentId);
     if (route.startsWith("deliveries/")) {
-      if (request.method !== "GET") return send(response, 405, { error: "method not allowed" });
+      if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
       const deliveryId = encodedRequestId === undefined ? null : decodePathPart(encodedRequestId);
-      if (!deliveryId) return send(response, 404, { error: "not found" });
+      if (!deliveryId) return sendError(response, 404, "The delivery was not found.", false);
       return send(response, 200, this.#deliveryResult(agentId, deliveryId));
     }
     if (route === "pending") {
-      if (request.method !== "GET") return send(response, 405, { error: "method not allowed" });
-      const pending = this.#options.getLocalAttention(agentId);
-      return send(response, 200, {
-        ...pending,
-        prompts: pending.prompts.map((prompt) => ({
-          ...prompt,
-          questions: prompt.requiresOpenBot
-            ? []
-            : prompt.questions.map(({ id, header, question, options }) => ({ id, header, question, options })),
-        })),
-      });
+      if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
+      return send(response, 200, this.#pendingResult(agentId));
     }
-    if (request.method !== "POST") return send(response, 405, { error: "method not allowed" });
+    if (route === "framing") {
+      if (request.method !== "PUT") return sendError(response, 405, "The method is not allowed.", false);
+      const framing = parseFraming(await readJson(request));
+      const revision = this.#bridge.setAgentFraming(agentId, framing);
+      this.#bridge.publish("agent.changed", agentId, { agentId, framingRevision: revision });
+      return send(response, 200, { revision, agentId });
+    }
+    if (request.method !== "POST") return sendError(response, 405, "The method is not allowed.", false);
     if (route === "context/clear") {
       await runCauseEffect(this.#options.clearAgentContext(agentId));
       logger.info(`A local script started a new chat with agent ${agentId}.`);
@@ -291,14 +375,21 @@ export class AutomationServer {
     if (route === "messages") {
       const text = requiredString(value, "text", INPUT_LIMITS.messageText);
       const clientMessageId = requiredString(value, "clientMessageId", INPUT_LIMITS.identifier);
-      const now = this.#takeSlot(agentId);
+      const framing = value.framing === undefined ? undefined : parseFraming(value.framing);
+      const extra = Object.keys(value).filter((key) => !["text", "clientMessageId", "framing"].includes(key));
+      if (extra.length > 0) throw new HttpError(400, `${extra[0]} is not accepted here.`);
+      const input = { agentId, text, clientMessageId: `automation:${clientMessageId}` };
+      const now = this.#options.messageIsRetry(input) ? null : this.#takeSlot(agentId);
       try {
-        const receipt = await runCauseEffect(
-          this.#options.sendMessage({ agentId, text, clientMessageId: `automation:${clientMessageId}` }),
+        const receipt = await runCauseEffect(this.#options.sendMessage(input, framing));
+        this.#bridge.setDeliveryFraming(
+          receipt.deliveries.map((delivery) => delivery.id),
+          agentId,
+          framing,
         );
         return send(response, 202, receipt);
       } catch (error) {
-        this.#releaseSlot(agentId, now);
+        if (now !== null) this.#releaseSlot(agentId, now);
         throw error;
       }
     }
@@ -338,17 +429,17 @@ export class AutomationServer {
   async #run(request: IncomingMessage, response: ServerResponse, agentId: string, routineId: string): Promise<void> {
     const value = await readJson(request);
     const payload = value.payload ?? "";
-    if (!isString(payload)) return send(response, 400, { error: "payload must be a string." });
+    if (!isString(payload)) return sendError(response, 400, "The payload must be a string.", false);
     const waitId = value.waitId;
     if (waitId !== undefined && (!isString(waitId) || !waitId || waitId.length > INPUT_LIMITS.identifier))
-      return send(response, 400, { error: "waitId must be a wait id." });
+      return sendError(response, 400, "waitId must be a wait ID.", false);
     if (payload.length > INPUT_LIMITS.automationPayload) {
       const error = sourceText("error.agent.automationPayloadTooLong", { limit: INPUT_LIMITS.automationPayload });
-      return send(response, 413, { error });
+      return sendError(response, 413, error, false);
     }
     this.#requireAgent(agentId, true);
     if (!this.#options.listRoutines(agentId).some((routine) => routine.id === routineId)) {
-      return send(response, 404, { error: sourceText("error.backend.routineGone") });
+      return sendError(response, 404, sourceText("error.backend.routineGone"), false);
     }
     const now = this.#takeSlot(agentId, true);
     let run: Pick<RoutineRun, "id" | "deliveryId">;
@@ -358,7 +449,7 @@ export class AutomationServer {
       );
     } catch (error) {
       this.#releaseSlot(agentId, now);
-      if (error instanceof RoutineInputError) return send(response, 409, { error: error.message });
+      if (error instanceof RoutineInputError) return sendError(response, 409, error.message);
       throw error;
     }
     logger.info(`A local script ran routine ${routineId} of agent ${agentId}.`);
@@ -396,6 +487,60 @@ export class AutomationServer {
       }));
   }
 
+  #publicAgents() {
+    return this.#listAgents().map(({ id, name }) => ({ id, name }));
+  }
+
+  #pendingResult(agentId: string) {
+    const pending = this.#options.getLocalAttention(agentId);
+    return {
+      prompts: pending.prompts.map((prompt) => ({
+        ...prompt,
+        requestId: prompt.requestId,
+        requiresOpenBot: prompt.requiresOpenBot,
+        requiresEngineUi: prompt.requiresOpenBot,
+        questions: prompt.requiresOpenBot
+          ? []
+          : prompt.questions.map(({ id, header, question, options }) => ({ id, header, question, options })),
+      })),
+      approvals: pending.approvals.map((approval) => ({
+        ...approval,
+        requestId: approval.requestId,
+        kind: approval.kind,
+        command: approval.command,
+        workingDirectory: approval.cwd,
+        reason: approval.reason,
+        grantRoot: approval.grantRoot,
+        permissionsJson: approval.permissions === null ? null : JSON.stringify(approval.permissions),
+      })),
+      browserTakeovers: pending.browserTakeovers,
+      handoffs: pending.browserTakeovers.map((request) => ({
+        requestId: request.requestId,
+        kind: "browser",
+      })),
+    };
+  }
+
+  #status() {
+    return {
+      protocol: OPENBOT_FORK_BRIDGE_PROTOCOL,
+      engineId: "openbot",
+      available: true,
+      detail: null,
+      revision: OPENBOT_FORK_BRIDGE_REVISION,
+      capabilities: [
+        "messaging",
+        "delivery_tracking",
+        "prompt_answers",
+        "approvals",
+        "model_settings",
+        "clear_context",
+        "prompt_overrides",
+        "events",
+      ],
+    };
+  }
+
   #releaseSlot(agentId: string, time: number): void {
     const runs = this.#runs.get(agentId);
     const index = runs?.indexOf(time) ?? -1;
@@ -406,6 +551,72 @@ export class AutomationServer {
     if (!header?.startsWith("Bearer ") || this.#token.length === 0) return false;
     const candidate = Buffer.from(header.slice(7));
     return candidate.length === this.#token.length && timingSafeEqual(candidate, this.#token);
+  }
+
+  #upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, webSockets: WebSocketServer): void {
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    if (path !== BRIDGE_EVENT_PATH) {
+      refuseUpgrade(socket, 404, "Not Found");
+      return;
+    }
+    if (request.headers.host !== `127.0.0.1:${this.#port}` || request.headers.origin !== undefined) {
+      refuseUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+    if (!this.#authorized(request.headers.authorization)) {
+      refuseUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    webSockets.handleUpgrade(request, socket, head, (client) => this.#connectWebSocket(client));
+  }
+
+  #connectWebSocket(client: WebSocket): void {
+    let receivedSubscribe = false;
+    client.on("message", (raw) => {
+      if (receivedSubscribe) {
+        sendSocket(client, { type: "error", error: { code: "invalid_request", message: "Already subscribed." } });
+        client.close(1008, "Already subscribed");
+        return;
+      }
+      const subscribe = parseSubscribe(raw);
+      if (!subscribe) {
+        sendSocket(client, { type: "error", error: { code: "invalid_request", message: "Invalid subscribe frame." } });
+        client.close(1008, "Invalid subscribe frame");
+        return;
+      }
+      receivedSubscribe = true;
+      const allowed = new Set(this.#publicAgents().map((agent) => agent.id));
+      const requested = subscribe.agentIds.filter((id) => allowed.has(id));
+      const agentIds = subscribe.agentIds.length === 0 ? null : new Set(requested);
+      this.#subscriptions.set(client, agentIds);
+      sendSocket(client, {
+        type: "subscribed",
+        revision: OPENBOT_FORK_BRIDGE_REVISION,
+        lastSequence: this.#bridge.lastSequence(),
+      });
+      const first = this.#bridge.firstSequence();
+      if (first !== null && subscribe.resumeAfter < first - 1) {
+        sendSocket(client, { type: "reset", reason: "history-expired" });
+        return;
+      }
+      for (const event of this.#bridge.eventsAfter(subscribe.resumeAfter))
+        if (this.#eventAllowed(event, agentIds)) sendSocket(client, event);
+    });
+    client.on("error", () => client.terminate());
+  }
+
+  #broadcast(event: BridgeEvent): void {
+    for (const client of this.#webSockets?.clients ?? []) {
+      const agentIds = this.#subscriptions.get(client);
+      if (agentIds === undefined || !this.#eventAllowed(event, agentIds)) continue;
+      sendSocket(client, event);
+    }
+  }
+
+  #eventAllowed(event: BridgeEvent, agentIds: ReadonlySet<string> | null): boolean {
+    if (event.agentId === null) return true;
+    if (!this.#publicAgents().some((agent) => agent.id === event.agentId)) return false;
+    return agentIds === null || agentIds.has(event.agentId);
   }
 }
 
@@ -442,6 +653,41 @@ const ROUTING_ID_KEYS: ReadonlySet<string> = new Set([
 function send(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   response.end(JSON.stringify(responseValue(body)));
+}
+
+function sendError(response: ServerResponse, status: number, message: string, retryable?: boolean): void {
+  const retry = retryable ?? (status === 429 || status === 503);
+  send(response, status, {
+    error: {
+      code: bridgeErrorCode(status),
+      message,
+      retryable: retry,
+      retryAfterSeconds: null,
+    },
+  });
+}
+
+function bridgeErrorCode(
+  status: number,
+):
+  | "invalid_request"
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "method_not_allowed"
+  | "conflict"
+  | "payload_too_large"
+  | "rate_limited"
+  | "unavailable" {
+  if (status === 400 || status === 422 || status === 415) return "invalid_request";
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 405) return "method_not_allowed";
+  if (status === 409) return "conflict";
+  if (status === 413) return "payload_too_large";
+  if (status === 429) return "rate_limited";
+  return "unavailable";
 }
 
 function responseValue(value: unknown, key?: string): LogValue {
@@ -489,4 +735,63 @@ function requiredString(value: DynamicRecord, key: string, limit: number): strin
   const text = value[key];
   if (!isString(text) || !text.trim() || text.length > limit) throw new HttpError(400, `${key} is invalid.`);
   return text;
+}
+
+function parseFraming(value: unknown): AgentFraming {
+  if (!isDynamicRecord(value)) throw new HttpError(400, "framing must be an object.");
+  const extra = Object.keys(value).filter((key) => !["systemPrompt", "role", "instructions"].includes(key));
+  if (extra.length > 0) throw new HttpError(400, `${extra[0]} is not accepted in framing.`);
+  if (!isString(value.systemPrompt)) throw new HttpError(400, "systemPrompt is required in framing.");
+  const role = optionalFramingString(value.role, "role");
+  const instructions = optionalFramingString(value.instructions, "instructions");
+  if (value.systemPrompt.length > INPUT_LIMITS.messageText)
+    throw new HttpError(400, "systemPrompt is too long in framing.");
+  return {
+    systemPrompt: value.systemPrompt,
+    ...(role ? { role } : {}),
+    ...(instructions ? { instructions } : {}),
+  };
+}
+
+function optionalFramingString(value: unknown, key: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isString(value) || value.length > INPUT_LIMITS.messageText)
+    throw new HttpError(400, `${key} is invalid in framing.`);
+  return value;
+}
+
+function parseSubscribe(raw: RawData): { resumeAfter: number; agentIds: string[] } | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw.toString());
+  } catch {
+    return null;
+  }
+  if (!isDynamicRecord(value) || value.type !== "subscribe" || value.protocol !== OPENBOT_FORK_BRIDGE_PROTOCOL)
+    return null;
+  const resumeAfter = value.resumeAfter ?? 0;
+  const agentIds = value.agentIds;
+  if (
+    !isNumber(resumeAfter) ||
+    !Number.isSafeInteger(resumeAfter) ||
+    resumeAfter < 0 ||
+    !Array.isArray(agentIds) ||
+    !agentIds.every((id) => isString(id) && id.length > 0 && id.length <= INPUT_LIMITS.identifier && id === id.trim())
+  )
+    return null;
+  const ids: string[] = [];
+  for (const id of agentIds) {
+    if (!isString(id)) return null;
+    ids.push(id);
+  }
+  return { resumeAfter, agentIds: ids };
+}
+
+function sendSocket(client: WebSocket, value: unknown): void {
+  if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(responseValue(value)));
+}
+
+function refuseUpgrade(socket: Duplex, status: number, reason: string): void {
+  socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
 }

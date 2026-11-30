@@ -14,6 +14,7 @@ import { ContextResetBusyError } from "@openbot/contracts/team-protocol/context-
 import { registerSecretValue } from "@openbot/logging";
 import { Effect } from "effect";
 import { AgentSettingsRefused } from "../src/backend/agent/agent-settings-refused";
+import { OpenBotForkBridge } from "../src/backend/agent/openbot-fork-bridge";
 import { AutomationServer, type UpdatedAgent } from "../src/main/automation-server";
 
 const OUT = resolve(import.meta.dirname, "../.openbot-build/automation-cli-e2e");
@@ -67,6 +68,7 @@ const models = [
   model("opencode", "opencode/big-pickle", "medium", ["low", "medium"]),
 ];
 const deliveries = new Map<string, FakeDelivery>();
+const sentMessageIds = new Set<string>();
 const updates: UpdateAgentInput[] = [];
 const cleared: string[] = [];
 let busy = false;
@@ -89,6 +91,7 @@ function deliveryState(
 const root = mkdtempSync(join(tmpdir(), "openbot-cli-e2e-"));
 const options: ConstructorParameters<typeof AutomationServer>[0] = {
   root,
+  bridge: new OpenBotForkBridge(),
   listAgents: () => agents,
   agentDefaults: () => ({ ...DEFAULT_AGENT_DEFAULTS, automationRunsPerHour }),
   listModels: () => models,
@@ -96,6 +99,7 @@ const options: ConstructorParameters<typeof AutomationServer>[0] = {
   listRoutines: () => [],
   runRoutine: () => Effect.die(new Error("No routine runs in this test.")),
   sendMessage: (input) => {
+    if (input.clientMessageId) sentMessageIds.add(input.clientMessageId);
     const id = `delivery-${deliveries.size + 1}`;
     const outcome: Outcome =
       input.text === "please fail"
@@ -116,6 +120,7 @@ const options: ConstructorParameters<typeof AutomationServer>[0] = {
     };
     return Effect.succeed(receipt);
   },
+  messageIsRetry: (input) => sentMessageIds.has(input.clientMessageId ?? ""),
   getLocalAttention: (agentId) => {
     const newest = [...deliveries.values()].at(-1);
     const waiting = newest?.agentId === agentId && (newest.outcome === "person" || newest.outcome === "behind");

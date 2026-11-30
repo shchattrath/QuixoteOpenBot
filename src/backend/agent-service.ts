@@ -276,6 +276,7 @@ import {
   startingModel,
   workflowProvider,
 } from "./agent/model-choice";
+import type { AgentFraming, OpenBotForkBridge } from "./agent/openbot-fork-bridge";
 import {
   type AgentFeedback,
   type AgentMessageSteer,
@@ -533,6 +534,7 @@ export interface AgentServiceOptions {
   computerUseMissingPermissions?: () => readonly MacPermissionId[];
   codexIdleSessions?: { releaseAfterMs: number; idleLimit: number };
   creditMedia?: CreditMediaGateway | null;
+  bridge?: OpenBotForkBridge;
 }
 
 const USER_SEND_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -589,6 +591,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   readonly #pendingAgentCreates = new Map<string, Deferred.Deferred<AgentSummary, AgentLifecycleFailed>>();
   readonly #store: AgentStore;
   readonly #mailbox: MailboxStore;
+  readonly #bridge: OpenBotForkBridge | undefined;
   readonly #browser: AgentBrowserHost;
   readonly #reader: ConversationReader;
   readonly #memories: AgentMemories;
@@ -665,6 +668,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   constructor(options: AgentServiceOptions) {
     super();
+    this.#bridge = options.bridge;
     this.#mcpAgentAccess = options.mcpAgentAccess;
     this.#usageReportWorkerPath = options.usageReportWorkerPath ?? null;
     this.#hiddenModels = options.hiddenModels;
@@ -1475,6 +1479,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       branchThread: (threadId) => this.#tasks.isBranchThread(threadId),
       importedHistory: (threadId) => store.database.threadHasEvent(threadId, HISTORY_IMPORTED_EVENT),
       routineThread: (threadId) => this.#tasks.isRoutineThreadId(threadId),
+      bridge: this.#bridge,
       ...(approvalAutomation === undefined
         ? {}
         : { asksFirst: (agentId: string) => !approvalAutomation.autoApproves(agentId) }),
@@ -1913,6 +1918,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
           this.#mayRecoverOrphanedDeliveries(agentId) ? this.#recoverOrphanedDeliveries(agentId) : null,
         turnRestarting: (turnId) => this.#turn.forgetEnded(turnId),
         deliveriesStarting: (deliveryIds, start) => this.#turn.deliveriesStarting(deliveryIds, start),
+        bridgeFraming: (agentId, deliveryIds) => this.#bridge?.framingForTurn(agentId, deliveryIds) ?? null,
         startRequestedNewChat: (agentId, queuedRuns) => this.#startRequestedNewChat(agentId, queuedRuns),
         dropRequestedNewChat: (agentId) => {
           if (this.#requestedNewChats.delete(agentId))
@@ -7148,6 +7154,20 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     return receipt;
   }).bind(this);
 
+  readonly sendMessageFromBridge = Effect.fn("AgentService.sendMessageFromBridge")(function* (
+    this: AgentService,
+    input: SendMessageInput,
+    framing?: AgentFraming,
+  ): Effect.fn.Return<QueuedMessageReceipt, AgentLifecycleFailed> {
+    return yield* this.#sendMessageOnce(input, undefined, undefined, framing);
+  }).bind(this);
+
+  isBridgeMessageRetry(input: SendMessageInput): boolean {
+    if (!input.clientMessageId) return false;
+    const key = userSendKey(undefined, input.agentId, input.clientMessageId);
+    return this.#mailbox.receiptForKey(key) !== null || this.#pendingUserSends.has(key);
+  }
+
   #noteFromChrome(deliveryIds: readonly string[]): void {
     for (const deliveryId of deliveryIds) this.#fromChrome.add(deliveryId);
     for (const deliveryId of this.#fromChrome) {
@@ -7161,8 +7181,20 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     input: SendMessageInput,
     sender: ConversationMessageSender | undefined,
     timezone: string | undefined,
+    bridgeFraming?: AgentFraming,
   ): Effect.fn.Return<QueuedMessageReceipt, AgentLifecycleFailed> {
-    if (!input.clientMessageId) return yield* this.#sendUserMessage(input, sender, timezone);
+    if (!input.clientMessageId)
+      return yield* this.#sendUserMessage(
+        input,
+        sender,
+        timezone,
+        undefined,
+        false,
+        false,
+        undefined,
+        false,
+        bridgeFraming,
+      );
     const idempotencyKey = userSendKey(sender, input.agentId, input.clientMessageId);
     this.#mailbox.forgetIdempotencyKeys("user-send:", new Date(Date.now() - USER_SEND_RETRY_WINDOW_MS));
     const stored = this.#mailbox.receiptForKey(idempotencyKey);
@@ -7171,7 +7203,17 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     if (pending) return yield* Deferred.await(pending);
     const send = Deferred.makeUnsafe<QueuedMessageReceipt, AgentLifecycleFailed>();
     this.#pendingUserSends.set(idempotencyKey, send);
-    return yield* this.#sendUserMessage(input, sender, timezone, idempotencyKey).pipe(
+    return yield* this.#sendUserMessage(
+      input,
+      sender,
+      timezone,
+      idempotencyKey,
+      false,
+      false,
+      undefined,
+      false,
+      bridgeFraming,
+    ).pipe(
       Effect.onExit((exit) => Deferred.done(send, exit)),
       Effect.ensuring(Effect.sync(() => this.#pendingUserSends.delete(idempotencyKey))),
     );
@@ -7187,6 +7229,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     agentSetup = false,
     relayed?: LiveVoiceRelayed,
     lateAnswer = false,
+    bridgeFraming?: AgentFraming,
   ) {
     const validateRecipient = yield* lifecycleStep("prepare message delivery", () =>
       this.#mailbox.prepareDelivery([input.agentId]),
@@ -7247,6 +7290,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         operation: "send message",
         cause: new Error(sourceText("error.agent.queuedMessageCreateFailed")),
       });
+    this.#bridge?.setDeliveryFraming([delivery.delivery.id], agent.id, bridgeFraming);
     if (relayed) {
       this.#liveVoiceRelayed.set(delivery.delivery.id, relayed);
       for (const deliveryId of this.#liveVoiceRelayed.keys()) {

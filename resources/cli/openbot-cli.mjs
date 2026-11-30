@@ -108,7 +108,12 @@ async function requestOnce(target, method, path, body) {
     value = text ? JSON.parse(text) : null;
   } catch {}
   if (response.ok) return value;
-  const reason = value && typeof value.error === "string" ? value.error : `HTTP ${response.status}`;
+  const reason =
+    value && typeof value.error === "string"
+      ? value.error
+      : value?.error && typeof value.error.message === "string"
+        ? value.error.message
+        : `HTTP ${response.status}`;
   if (response.status === 401) throw new CliError(reason, EXIT.unreachable, true);
   throw new CliError(reason, response.status === 403 ? EXIT.unreachable : EXIT.failed);
 }
@@ -202,7 +207,10 @@ async function waitForDelivery(target, agent, deliveryId, timeoutMs) {
       }
       if (delivery.status === "running" || delivery.status === "queued") {
         const pending = await request(target, "GET", `${base}/pending`);
-        const waiting = pending.prompts.length + pending.approvals.length + pending.browserTakeovers.length;
+        const waiting =
+          pending.prompts.length +
+          pending.approvals.length +
+          (pending.browserTakeovers?.length ?? pending.handoffs?.length ?? 0);
         if (waiting > 0) return { result: { ...delivery, state: "needs-person", pending }, exitCode: EXIT.needsPerson };
       }
     } catch (error) {

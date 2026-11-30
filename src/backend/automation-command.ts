@@ -3,6 +3,7 @@ import { join } from "node:path";
 export const AUTOMATION_URL_FILE = "url";
 export const AUTOMATION_TOKEN_FILE = "token";
 export const AUTOMATION_HEADERS_FILE = "headers";
+export const AUTOMATION_PROTOCOL_FILE = "protocol";
 
 export function automationRoot(userDataPath: string): string {
   return join(userDataPath, "automation");

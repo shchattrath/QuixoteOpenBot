@@ -77,6 +77,7 @@ import {
 } from "./handoff-history";
 import { decodeCapturedSteps, readCapturedSteps } from "./handoff-tool-steps";
 import { mcpFallbackRunsServer } from "./mcp-tools";
+import type { AgentFraming, OpenBotForkBridge } from "./openbot-fork-bridge";
 import { isProviderTimeout } from "./provider-status";
 import { sessionSettingsIdentity } from "./session-settings";
 import { isArchivedThreadError, isMissingProviderSessionError, providerLabel } from "./thread-items";
@@ -194,6 +195,7 @@ export interface ThreadLifecycleOptions {
   importedHistory?: (threadId: string) => boolean;
   routineThread?: (threadId: string) => boolean;
   asksFirst?: (agentId: string) => boolean;
+  bridge?: OpenBotForkBridge;
 }
 
 export class ThreadLifecycle {
@@ -229,6 +231,7 @@ export class ThreadLifecycle {
   readonly #importedHistory: (threadId: string) => boolean;
   readonly #routineThread: (threadId: string) => boolean;
   readonly #asksFirst: (agentId: string) => boolean;
+  readonly #bridge: OpenBotForkBridge | undefined;
   readonly #pendingHandoffs = new Map<string, string>();
   readonly #givenTurnContext = new Map<string, string>();
   readonly #handoffWrites = Semaphore.makeUnsafe(1);
@@ -273,6 +276,7 @@ export class ThreadLifecycle {
     this.#importedHistory = options.importedHistory ?? (() => false);
     this.#routineThread = options.routineThread ?? (() => false);
     this.#asksFirst = options.asksFirst ?? (() => false);
+    this.#bridge = options.bridge;
   }
 
   approvalPolicy(agent: Pick<AgentSummary, "id" | "access">): CodexApprovalPolicy {
@@ -426,6 +430,7 @@ export class ThreadLifecycle {
     agent: AgentSummary,
     client: AgentClient,
     executionThreadId?: string,
+    framing?: AgentFraming | null,
   ) {
     const publicThreadId =
       executionThreadId ?? (yield* this.#store.ensureThreadId(agent.id).pipe(toThreadOperationFailed));
@@ -453,6 +458,7 @@ export class ThreadLifecycle {
           client,
           publicThreadId,
           "configuration-change",
+          framing,
         );
         yield* this.#releaseProviderSession(session.externalSessionId, client);
         yield* threadStep(() => {
@@ -461,16 +467,24 @@ export class ThreadLifecycle {
         });
         return replacement;
       }
-      const turnContext = yield* this.#turnContextKey(currentAgent, client);
+      const turnContext = yield* this.#turnContextKey(currentAgent, client, framing);
       if (
         this.#conversation.loadedClientFor(session.externalSessionId) !== client ||
-        this.#turnContextChanged(client, session.externalSessionId, turnContext)
+        this.#turnContextChanged(session.externalSessionId, turnContext)
       ) {
-        const resumed = yield* Effect.result(this.resumeThread(currentAgent, client, session.externalSessionId));
+        const resumed = yield* Effect.result(
+          this.resumeThread(currentAgent, client, session.externalSessionId, framing),
+        );
         if (Result.isFailure(resumed)) {
           if (!isMissingProviderSessionError(resumed.failure.cause, client.provider)) return yield* resumed.failure;
           yield* threadStep(() => this.retireProviderSession(currentAgent, session.externalSessionId));
-          const replacement = yield* this.startProviderThread(currentAgent, client, publicThreadId, "missing-session");
+          const replacement = yield* this.startProviderThread(
+            currentAgent,
+            client,
+            publicThreadId,
+            "missing-session",
+            framing,
+          );
           this.#hooks.logRecovery(currentAgent.id, client.provider, "replaced");
           return replacement;
         }
@@ -478,7 +492,7 @@ export class ThreadLifecycle {
       this.#conversation.bindThread(session.externalSessionId, agent.id, publicThreadId);
       return session.externalSessionId;
     }
-    return yield* this.startProviderThread(currentAgent, client, publicThreadId);
+    return yield* this.startProviderThread(currentAgent, client, publicThreadId, undefined, framing);
   }, Effect.uninterruptible).bind(this);
 
   holdRuntimeRefresh(agentId: string, sideThread = false): () => void {
@@ -546,10 +560,11 @@ export class ThreadLifecycle {
     client: AgentClient,
     publicThreadId: string,
     reason?: "configuration-change" | "missing-session",
+    framing?: AgentFraming | null,
   ) {
     return yield* Effect.acquireUseRelease(
       Effect.sync(() => this.holdRuntimeRefresh(agent.id, this.#conversation.isSideThread(publicThreadId))),
-      () => this.#startProviderThread(agent, client, publicThreadId, reason),
+      () => this.#startProviderThread(agent, client, publicThreadId, reason, framing),
       (release) => Effect.sync(release),
     );
   }, Effect.uninterruptible).bind(this);
@@ -559,6 +574,7 @@ export class ThreadLifecycle {
     owner: AgentSummary,
     client: AgentClient,
     routineThreadId?: string,
+    framing?: AgentFraming | null,
   ) {
     const chatThreadId = yield* this.#store.ensureThreadId(owner.id).pipe(toThreadOperationFailed);
     const publicThreadId = routineThreadId ?? chatThreadId;
@@ -570,7 +586,7 @@ export class ThreadLifecycle {
         : undefined;
       return renderRoutineHandoff(chat, names, earlierRuns);
     });
-    const { params } = yield* this.#startParams(owner, client, publicThreadId);
+    const { params } = yield* this.#startParams(owner, client, publicThreadId, framing);
     const response = yield* client
       .request(
         "thread/start",
@@ -647,6 +663,7 @@ export class ThreadLifecycle {
     owner: AgentSummary,
     client: AgentClient,
     publicThreadId: string,
+    framing?: AgentFraming | null,
   ) {
     const agent = this.#sessionAgent(owner, publicThreadId);
     yield* checkAgentFolders(agent);
@@ -682,6 +699,7 @@ export class ThreadLifecycle {
         mcpServers,
         instructionsFile,
         yield* this.#workspaceSkills(agent, client),
+        framing ?? this.#bridge?.framingForTurn(agent.id, []) ?? null,
       ),
       serviceName: "openbot",
       dynamicTools: visibleDynamicTools(client.provider),
@@ -695,10 +713,12 @@ export class ThreadLifecycle {
     client: AgentClient,
     publicThreadId: string,
     reason?: "configuration-change" | "missing-session",
+    framing?: AgentFraming | null,
   ) {
-    const givenContext = yield* this.#turnContextKey(owner, client);
+    const turnFraming = framing ?? this.#bridge?.framingForTurn(owner.id, []) ?? null;
+    const givenContext = yield* this.#turnContextKey(owner, client, turnFraming);
     const { agent, mcpServers, toolRuntimes, own, environment, proxy, instructionsFile, params } =
-      yield* this.#startParams(owner, client, publicThreadId);
+      yield* this.#startParams(owner, client, publicThreadId, turnFraming);
     const mcpSet = this.#mcpSetFingerprint(mcpServers, toolRuntimes);
     const response = yield* client
       .request("thread/start", { ...params, ephemeral: false }, decodeThreadResponse)
@@ -766,7 +786,7 @@ export class ThreadLifecycle {
         });
       return yield* prepared.failure;
     }
-    this.#rememberTurnContext(client, externalThreadId, givenContext);
+    this.#rememberTurnContext(externalThreadId, givenContext);
     this.#conversation.bindThread(externalThreadId, agent.id, publicThreadId);
     this.#conversation.markThreadLoaded(externalThreadId, client);
     this.#conversation.ensureSnapshot(agent.id, publicThreadId);
@@ -1015,12 +1035,14 @@ export class ThreadLifecycle {
     this: ThreadLifecycle,
     agent: AgentSummary,
     client: AgentClient,
+    framing?: AgentFraming | null,
   ) {
     const file = this.#instructionsFileInTurns(client) ? (yield* this.#instructionsFile(agent, client)).file : null;
     return JSON.stringify([
       this.#sectionTeammates(agent.id),
       this.#passwordVaultConnected(),
       file && [file.fileName, file.text, file.truncated],
+      framing ?? this.#bridge?.framingForTurn(agent.id, []) ?? null,
     ]);
   }).bind(this);
 
@@ -1028,13 +1050,13 @@ export class ThreadLifecycle {
     return client.provider === "claude" && client.turnContext === true;
   }
 
-  #rememberTurnContext(client: AgentClient, externalThreadId: string, key: string): void {
-    if (client.turnContext === true) this.#givenTurnContext.set(externalThreadId, key);
+  #rememberTurnContext(externalThreadId: string, key: string): void {
+    this.#givenTurnContext.set(externalThreadId, key);
   }
 
-  #turnContextChanged(client: AgentClient, externalThreadId: string, current: string): boolean {
+  #turnContextChanged(externalThreadId: string, current: string): boolean {
     const given = this.#givenTurnContext.get(externalThreadId);
-    return client.turnContext === true && given !== undefined && given !== current;
+    return given !== undefined && given !== current;
   }
 
   #computerUseInOwnChat(agent: AgentSummary, publicThreadId: string): boolean {
@@ -1197,6 +1219,7 @@ export class ThreadLifecycle {
     mcpServers: readonly McpServerConfig[],
     instructionsFile: InstructionsFileInPrompt,
     workspaceSkills: readonly string[] = [],
+    framing: AgentFraming | null = this.#bridge?.framingForTurn(agent.id, []) ?? null,
   ): DynamicRecord {
     const memoryEnabled = agentMemoryEnabled(agent);
     const memories = memoryEnabled ? this.#memories.essentialFor(agent.id) : [];
@@ -1222,6 +1245,7 @@ export class ThreadLifecycle {
       teammatesInTurns: client.turnContext === true,
       savedLoginsInTurns: client.turnContext === true,
       instructionsFileInTurns: this.#instructionsFileInTurns(client),
+      bridgeFraming: framing ?? undefined,
       sectionTeammates: section,
       homeSkills,
       workspaceSkills,
@@ -1321,6 +1345,7 @@ export class ThreadLifecycle {
     owner: AgentSummary,
     client: AgentClient,
     externalThreadId: string,
+    framing?: AgentFraming | null,
   ): Effect.fn.Return<DynamicRecord, ThreadOperationFailed> {
     const publicThreadId = this.#conversation.publicThreadId(owner.id, externalThreadId);
     const computerUseInOwnChat = this.#computerUseInOwnChat(owner, publicThreadId);
@@ -1353,6 +1378,7 @@ export class ThreadLifecycle {
         configs,
         instructionsFile,
         yield* this.#workspaceSkills(agent, client),
+        framing ?? this.#bridge?.framingForTurn(agent.id, []) ?? null,
       ),
       ...(client.provider === "codex" ? {} : { dynamicTools: visibleDynamicTools(client.provider) }),
       ...(yield* this.codexConfigEffect(
@@ -1371,12 +1397,13 @@ export class ThreadLifecycle {
     agent: AgentSummary,
     client: AgentClient,
     externalThreadId: string,
+    framing?: AgentFraming | null,
   ) {
     const releasing = this.#idleReleases.get(externalThreadId);
     if (releasing) yield* Deferred.await(releasing);
     this.#conversation.bindThread(externalThreadId, agent.id);
-    const givenContext = yield* this.#turnContextKey(agent, client);
-    const params = yield* this.threadParams(agent, client, externalThreadId);
+    const givenContext = yield* this.#turnContextKey(agent, client, framing);
+    const params = yield* this.threadParams(agent, client, externalThreadId, framing);
     const resumed = yield* Effect.result(
       client.request("thread/resume", params, decodeRecordResponse).pipe(toThreadOperationFailed),
     );
@@ -1388,7 +1415,7 @@ export class ThreadLifecycle {
         .pipe(toThreadOperationFailed);
       response = yield* client.request("thread/resume", params, decodeRecordResponse).pipe(toThreadOperationFailed);
     } else response = resumed.success;
-    this.#rememberTurnContext(client, externalThreadId, givenContext);
+    this.#rememberTurnContext(externalThreadId, givenContext);
     this.#conversation.markThreadLoaded(externalThreadId, client);
     yield* this.#nameSession(client, externalThreadId, agent, getString(getRecord(response, "thread"), "name"));
     yield* this.#archiveRetries.retry(client);
