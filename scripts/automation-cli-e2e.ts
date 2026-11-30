@@ -171,6 +171,7 @@ const options: ConstructorParameters<typeof AutomationServer>[0] = {
     cleared.push(agentId);
     return Effect.void;
   },
+  marketplace: () => ({ plugins: [], servers: [] }),
 };
 let server = new AutomationServer(options);
 let restarted: Promise<void> | null = null;

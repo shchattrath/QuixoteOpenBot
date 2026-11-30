@@ -106,6 +106,17 @@ describe("OpenBot fork bridge", () => {
           reasoningEffort: input.reasoningEffort ?? "high",
         }),
       clearAgentContext: () => Effect.void,
+      marketplace: () => ({
+        plugins: [
+          {
+            slug: "example",
+            name: "Example",
+            installed: true,
+            enabled: false,
+          },
+        ],
+        servers: [{ id: "server-1", name: "Example", transport: "http", enabled: false, catalogSlug: "example" }],
+      }),
     });
     await Effect.runPromise(server.sync());
     baseUrl = (await readFile(join(root, "url"), "utf8")).trim();
@@ -149,6 +160,7 @@ describe("OpenBot fork bridge", () => {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: "{",
     });
+
     expect(invalid.status).toBe(400);
     expect(await invalid.json()).toEqual({
       error: {
@@ -166,6 +178,17 @@ describe("OpenBot fork bridge", () => {
     });
     expect(large.status).toBe(413);
     expect(await large.json()).toMatchObject({ error: { code: "payload_too_large" } });
+  });
+
+  it("returns redacted marketplace catalog and installed state", async () => {
+    const response = await fetch(`${baseUrl}/v1/marketplace`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      plugins: [{ slug: "example", name: "Example", installed: true, enabled: false }],
+      servers: [{ id: "server-1", name: "Example", transport: "http", enabled: false, catalogSlug: "example" }],
+    });
   });
 
   it("keeps retry receipts stable, rejects mismatched payloads, and applies per-message framing precedence", async () => {

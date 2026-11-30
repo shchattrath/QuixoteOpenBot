@@ -2488,6 +2488,58 @@ export async function createApplicationServices({
     turnAnswer,
     updateAgent: (input) => service.updateAgent(input),
     clearAgentContext: (agentId) => service.clearAgentContext(agentId),
+    marketplace: () => {
+      const installed = service.listMcpServers();
+      const slugs = new Map(
+        installed.flatMap((server) => {
+          const slug = catalogPluginSlug(server, pluginCatalog.servers(), homedir());
+          return slug ? [[slug, server]] : [];
+        }),
+      );
+      return {
+        plugins: pluginCatalog.plugins().map((plugin) => {
+          const server = slugs.get(plugin.slug);
+          return {
+            slug: plugin.slug,
+            name: plugin.name,
+            tagline: plugin.tagline,
+            description: plugin.description,
+            category: plugin.category,
+            creatorName: plugin.creatorName,
+            iconUrl: plugin.iconUrl,
+            version: plugin.version,
+            featured: plugin.featured,
+            updatedAt: plugin.updatedAt,
+            websiteUrl: plugin.websiteUrl,
+            privacyPolicyUrl: plugin.privacyPolicyUrl,
+            termsUrl: plugin.termsUrl,
+            installed: server !== undefined,
+            enabled: server?.enabled ?? false,
+            prompts: plugin.prompts.map(({ id, text }) => ({ id, text })),
+            apps: plugin.apps.map((app) => ({
+              id: app.id,
+              name: app.name,
+              description: app.description,
+              iconUrl: app.iconUrl,
+              transport: app.server.transport,
+              setup:
+                "auth" in app.server && app.server.auth
+                  ? app.server.auth.flatMap((flow) =>
+                      flow.kind === "local" && Array.isArray(flow.steps) ? flow.steps : [],
+                    )
+                  : [],
+            })),
+          };
+        }),
+        servers: installed.map((server) => ({
+          id: server.id,
+          name: server.name,
+          transport: server.transport,
+          enabled: server.enabled,
+          catalogSlug: catalogPluginSlug(server, pluginCatalog.servers(), homedir()),
+        })),
+      };
+    },
     bridge: openBotForkBridge,
   });
   await Effect.runPromise(automation.removeStaleFiles());
