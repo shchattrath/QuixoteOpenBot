@@ -78,6 +78,7 @@ import { toAgentRemovalFailed } from "../backend/agent/agent-removal";
 import { pasteCodeLoginSupported } from "../backend/agent/cli-code-login";
 import { toHostedSiteOperationFailed } from "../backend/agent/hosted-site-coordinator";
 import { toMcpGatewayFailed } from "../backend/agent/mcp-gateway";
+import { OpenBotForkBridge } from "../backend/agent/openbot-fork-bridge";
 import { ProviderAccountStore } from "../backend/agent/provider-account-store";
 import { toToolOperationFailed } from "../backend/agent/tool-operation";
 import { AgentApiKeys } from "../backend/agent-api-keys";
@@ -2216,10 +2217,12 @@ export async function createApplicationServices({
     agents: () => service.listAgents(),
   });
   let hostedStorageGb: number | null = null;
+  const openBotForkBridge = new OpenBotForkBridge();
   const service: AgentService = new AgentService({
     store,
     mailbox,
     browser,
+    bridge: openBotForkBridge,
     usageReportWorkerPath: join(__dirname, "usage-report-worker.js"),
     finishCheck: true,
     cacheExpiryCompaction: () => cacheExpiryCompaction.get().enabled,
@@ -2477,16 +2480,19 @@ export async function createApplicationServices({
     providerStatuses: () => service.getStatus().providers ?? [],
     listRoutines: (agentId) => service.listRoutines(agentId),
     runRoutine: (input) => service.runRoutineFromAutomation(input),
-    sendMessage: (input) => service.sendMessage(input),
+    sendMessage: (input, framing) => service.sendMessageFromBridge(input, framing),
+    messageIsRetry: (input) => service.isBridgeMessageRetry(input),
     getLocalAttention: (agentId) => service.getLocalAttention(agentId),
     respondToLocalAttention: (agentId, input) => service.respondToLocalAttention(agentId, input),
     delivery: (deliveryId) => mailbox.getDelivery(deliveryId)?.delivery ?? null,
     turnAnswer,
     updateAgent: (input) => service.updateAgent(input),
     clearAgentContext: (agentId) => service.clearAgentContext(agentId),
+    bridge: openBotForkBridge,
   });
   await Effect.runPromise(automation.removeStaleFiles());
   service.on("event", (event) => {
+    automation.observeEvent(event);
     if (event.type === "agents-changed") Effect.runFork(automation.requestSync());
   });
   teardown.push(TEARDOWN_ORDER.automation, "the automation server", () => Effect.runPromise(automation.stop()));
