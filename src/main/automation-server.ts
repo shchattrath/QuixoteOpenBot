@@ -109,6 +109,7 @@ export interface AutomationServerOptions {
   turnAnswer: (agentId: string, turnId: string) => string | null;
   updateAgent: (input: UpdateAgentInput) => Effect.Effect<UpdatedAgent, { readonly cause: unknown }>;
   clearAgentContext: (agentId: string) => Effect.Effect<void, { readonly cause: unknown }>;
+  marketplace: () => { plugins: unknown[]; servers: unknown[] };
   bridge: OpenBotForkBridge;
 }
 
@@ -283,6 +284,10 @@ export class AutomationServer {
       if (path === "/v1/status") {
         if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
         return send(response, 200, this.#status());
+      }
+      if (path === "/v1/marketplace") {
+        if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
+        return send(response, 200, this.#options.marketplace());
       }
       if (path === "/v1/agents") {
         if (request.method !== "GET") return sendError(response, 405, "The method is not allowed.", false);
@@ -537,6 +542,7 @@ export class AutomationServer {
         "clear_context",
         "prompt_overrides",
         "events",
+        "mcp_marketplace",
       ],
     };
   }
